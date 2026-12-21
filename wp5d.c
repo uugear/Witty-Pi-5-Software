@@ -19,25 +19,38 @@
 #define PID_FILE_PATH           "/run/wp5d.pid"
 
 
-bool running = true;
+static volatile sig_atomic_t stop_requested = 0;
+static volatile sig_atomic_t stop_signal = 0;
 
 int i2c_dev = -1;
 
 
 /**
- * Signal handler
+ * Signal handler (async-signal-safe)
  */
 void handle_signal(int signum) {
-    
-    print_log("Caught signal %d\n", signum);
-    
-    running = false;
-    
-    close_i2c_device(i2c_dev);
-    
-    print_log("Exit now.\n");
-    
-    exit(0);
+    stop_signal = signum;
+    stop_requested = 1;
+}
+
+
+/**
+ * Remove the PID file only if it still contains own_pid
+ */
+static void remove_pid_file_if_owned(pid_t own_pid) {
+    FILE *fp = fopen(PID_FILE_PATH, "r");
+    if (fp == NULL) {
+        return;
+    }
+    char line[32];
+    pid_t file_pid = 0;
+    if (fgets(line, sizeof(line), fp) != NULL) {
+        file_pid = (pid_t)atoi(line);
+    }
+    fclose(fp);
+    if (file_pid == own_pid) {
+        unlink(PID_FILE_PATH);
+    }
 }
 
 
@@ -45,6 +58,18 @@ void handle_signal(int signum) {
  * Main function
  */
 int main(int argc, char *argv[]) {
+
+    // Process --poweroff and --reboot before touching the PID file so we do not kill a running daemon
+    for (int i = 1; i < argc; i ++) {
+        if (strcmp(argv[i], "--poweroff") == 0) {
+            i2c_set(-1, I2C_ADMIN_SHUTDOWN, ADMIN_RPI_POWERING_OFF);
+            return 0;
+        }
+        if (strcmp(argv[i], "--reboot") == 0) {
+            i2c_set(-1, I2C_ADMIN_SHUTDOWN, ADMIN_RPI_REBOOTING);
+            return 0;
+        }
+    }
 
     // Check for existing instance
     FILE *fp;
@@ -56,9 +81,13 @@ int main(int argc, char *argv[]) {
             existing_pid = atoi(line);
             fclose(fp);
 
-            if (kill(existing_pid, 0) == 0) {
+            if (existing_pid > 0 && existing_pid != getpid() && kill(existing_pid, 0) == 0) {
                 if (kill(existing_pid, SIGINT) == 0) {
                     print_log("Sent SIGINT to PID=%d\n", existing_pid);
+                    for (int wait_ms = 0; wait_ms < 2000 && kill(existing_pid, 0) == 0; wait_ms += 50) {
+                        struct timespec ts = { .tv_sec = 0, .tv_nsec = 50000000L };
+                        nanosleep(&ts, NULL);
+                    }
                 } else {
                     print_log("Sending SIGINT failed.\n");
                 }
@@ -73,18 +102,6 @@ int main(int argc, char *argv[]) {
         }
     }
 
-    // Process --poweroff and --reboot arguments
-    for (int i = 1; i < argc; i ++) {
-        if (strcmp(argv[i], "--poweroff") == 0) {
-            i2c_set(-1, I2C_ADMIN_SHUTDOWN, ADMIN_RPI_POWERING_OFF);
-            exit(0);
-        } 
-        if (strcmp(argv[i], "--reboot") == 0) {
-            i2c_set(-1, I2C_ADMIN_SHUTDOWN, ADMIN_RPI_REBOOTING);
-            exit(0);
-        }
-    }
-    
     // Save PID to file
     pid_t current_pid = getpid();
     print_log("Witty Pi 5 daemon V%s started. PID = %d\n", SOFTWARE_VERSION_STR, current_pid);
@@ -95,9 +112,15 @@ int main(int argc, char *argv[]) {
     }
     fprintf(fp, "%d", current_pid);
     fclose(fp);
-    
-    // Register signal handler
-    signal(SIGINT, handle_signal);
+
+    // Register async-signal-safe handlers for SIGINT and SIGTERM
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = handle_signal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
 
     // Print system information
     print_sys_info();
@@ -108,8 +131,11 @@ int main(int argc, char *argv[]) {
     // Main loop
     i2c_dev = open_i2c_device();
     int cur_model = MODEL_UNKNOWN;
-    while (running) {
+    while (!stop_requested) {
         sleep(1);
+        if (stop_requested) {
+            break;
+        }
         
         // Try to connect Witty Pi
         int model = get_wittypi_model();
@@ -161,6 +187,11 @@ int main(int argc, char *argv[]) {
     }
     
     // Clean up and exit
+    if (stop_requested) {
+        print_log("Caught signal %d\n", (int)stop_signal);
+        print_log("Exit now.\n");
+    }
     close_i2c_device(i2c_dev);
+    remove_pid_file_if_owned(current_pid);
     return 0;
 }
